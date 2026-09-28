@@ -21,8 +21,8 @@ class ActorContext(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    session_id: str
-    message: str
+    session_id: str = Field(..., max_length=128)
+    message: str = Field(..., min_length=1, max_length=2000)
 
 
 class ChatResponse(BaseModel):
@@ -38,6 +38,6 @@ class ToolResult(BaseModel):
 
 
 class SynthesizeVoiceRequest(BaseModel):
-    text: str
-    persona: str = "uk_jarvis"
+    text: str = Field(..., min_length=1, max_length=1000)
+    persona: str = Field(default="uk_jarvis", max_length=64)
 

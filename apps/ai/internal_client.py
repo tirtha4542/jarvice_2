@@ -54,6 +54,12 @@ from .config import settings
 from .models import ActorContext
 
 
+class BackendUnavailableError(Exception):
+    """Raised when apps/api is unreachable and we are NOT in dev mock mode."""
+    pass
+
+
+
 class InternalClient:
     def __init__(self) -> None:
         headers = {}
@@ -70,16 +76,20 @@ class InternalClient:
 
     # ---- 1. Role-based auth ----
     async def resolve_actor(self, user_token: str) -> Optional[ActorContext]:
-        if not settings.dev_mode_mock_backend:
-            try:
-                resp = await self._client.post("/auth/resolve-actor", json={"token": user_token})
-                if resp.status_code == 200:
-                    return ActorContext(**resp.json())
-            except Exception as e:
-                # If network connection fails, fallback to parsing token or mock
-                pass
+        if settings.dev_mode_mock_backend:
+            return self._mock_actor(user_token)
 
-        return self._mock_actor(user_token)
+        try:
+            resp = await self._client.post("/auth/resolve-actor", json={"token": user_token})
+            if resp.status_code == 200:
+                return ActorContext(**resp.json())
+            # Backend explicitly rejected the token (401/403)
+            return None
+        except httpx.RequestError as e:
+            # Network failure in production — never silently fall back to mock
+            raise BackendUnavailableError(
+                f"apps/api is unreachable: {type(e).__name__}"
+            ) from e
 
     # ---- 2. Context bootstrap ----
     async def get_context_bootstrap(self, actor: ActorContext) -> dict[str, Any]:

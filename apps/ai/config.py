@@ -20,10 +20,14 @@ class Settings(BaseSettings):
 
     log_level: str = "info"
 
-    # Flip to False once the backend team has implemented the 5 contract
-    # routes documented in internal_client.py / README.md. Until then,
-    # apps/ai runs fully standalone against local fixtures.
-    dev_mode_mock_backend: bool = True
+    # Flip to True ONLY for local dev until the backend team has implemented
+    # the 5 contract routes in internal_client.py / README.md.
+    # MUST be False in production.
+    dev_mode_mock_backend: bool = False
+
+    # Comma-separated allowed CORS origins for production.
+    # Example: "https://app.yourdomain.com,https://staff.yourdomain.com"
+    allowed_origins: str = "*"
 
     model_config = SettingsConfigDict(env_file=(Path(__file__).resolve().parent / ".env", Path(__file__).resolve().parent.parent / ".env", ".env"), extra="ignore")
 

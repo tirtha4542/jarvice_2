@@ -1,5 +1,5 @@
-import asyncio
 import json
+import logging
 from ..context.context_builder import build_context
 from ..conversations.store import ConversationStore
 from ..internal_client import InternalClient
@@ -7,6 +7,8 @@ from ..models import ActorContext
 from ..providers.groq_provider import GroqProvider
 from ..tools.executor import ToolExecutionError, ToolExecutor
 from ..tools.registry import tools_for_actor
+
+logger = logging.getLogger(__name__)
 
 MAX_TOOL_ITERATIONS = 5
 
@@ -121,7 +123,8 @@ class JarvisAgent:
             try:
                 response = await self._provider.generate(messages=messages, tools=tools)
             except Exception as exc:
-                err_msg = f"I encountered an error querying the model ({type(exc).__name__}): {str(exc)}"
+                logger.error("Groq error in stream: %s", exc, exc_info=True)
+                err_msg = "I'm having trouble right now. Please try again in a moment."
                 yield f"data: {json.dumps({'type': 'chunk', 'content': err_msg})}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'reply': err_msg})}\n\n"
                 return
@@ -129,12 +132,10 @@ class JarvisAgent:
             if not response.get("tool_calls"):
                 content = response.get("content") or "I don't have an answer for that right now."
                 
-                # Stream the final generated response word-by-word with realistic typing pace
                 words = content.split(" ")
                 for i, w in enumerate(words):
                     piece = w if i == len(words) - 1 else w + " "
                     yield f"data: {json.dumps({'type': 'chunk', 'content': piece})}\n\n"
-                    await asyncio.sleep(0.015)
 
                 self._store.append(session_id, {"role": "user", "content": message})
                 self._store.append(session_id, {"role": "assistant", "content": content})

@@ -57,7 +57,7 @@ TOOLS: dict[str, dict] = {
         },
     },
     "get_kitchen_queue": {
-        "required_permission": "items.write",
+        "required_permission": "orders.read",
         "risk_tier": "read_only",
         "schema": {
             "type": "function",
