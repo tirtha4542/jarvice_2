@@ -192,4 +192,66 @@ export class OutboxService {
       },
     });
   }
+
+  /**
+   * Emit LowStockAlert event
+   */
+  async emitLowStockAlert(params: {
+    skuId: number;
+    skuCode: string;
+    name: string;
+    onHand: number;
+    parLevel: number;
+    unit: string;
+    branchId: number;
+    severity?: 'LOW' | 'CRITICAL';
+  }) {
+    return this.recordAndDispatch({
+      eventType: 'LowStockAlert',
+      aggregateType: 'InventorySku',
+      aggregateId: String(params.skuId),
+      branchId: params.branchId,
+      payload: {
+        sku_id: params.skuId,
+        sku_code: params.skuCode,
+        name: params.name,
+        on_hand: params.onHand,
+        par_level: params.parLevel,
+        unit: params.unit,
+        severity: params.severity || (params.onHand <= params.parLevel * 0.5 ? 'CRITICAL' : 'LOW'),
+        timestamp: new Date().toISOString(),
+      },
+    });
+  }
+
+  /**
+   * Emit InventoryUpdated event
+   */
+  async emitInventoryUpdated(params: {
+    skuId: number;
+    skuCode: string;
+    name: string;
+    onHand: number;
+    parLevel: number;
+    unit: string;
+    branchId: number;
+    changeAmount: number;
+  }) {
+    return this.recordAndDispatch({
+      eventType: 'InventoryUpdated',
+      aggregateType: 'InventorySku',
+      aggregateId: String(params.skuId),
+      branchId: params.branchId,
+      payload: {
+        sku_id: params.skuId,
+        sku_code: params.skuCode,
+        name: params.name,
+        on_hand: params.onHand,
+        par_level: params.parLevel,
+        unit: params.unit,
+        change_amount: params.changeAmount,
+        timestamp: new Date().toISOString(),
+      },
+    });
+  }
 }

@@ -14,6 +14,7 @@ import { OrderStatus } from '../domain/order-status.enum';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { ActorContext } from '../../auth/domain/actor-context.interface';
 import { OutboxService } from '../../outbox/application/outbox.service';
+import { InventoryService } from '../../inventory/application/inventory.service';
 
 @Injectable()
 export class OrdersService {
@@ -22,6 +23,7 @@ export class OrdersService {
     @Inject(ORDER_REPOSITORY)
     private readonly orderRepo: IOrderRepository,
     private readonly outboxService: OutboxService,
+    private readonly inventoryService: InventoryService,
   ) {}
 
   async submitOrder(dto: CreateOrderDto, actor: ActorContext): Promise<Order> {
@@ -131,6 +133,13 @@ export class OrdersService {
       tableCode: updated.tableCode,
       branchId,
     });
+
+    // Auto-deduct inventory SKUs linked via recipe components and check for low stock
+    try {
+      await this.inventoryService.deductForOrder(updated.id!, branchId);
+    } catch (err) {
+      // Don't fail the order if inventory deduction encounters a non-fatal error
+    }
 
     return updated;
   }

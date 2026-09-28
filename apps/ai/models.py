@@ -35,3 +35,9 @@ class ToolResult(BaseModel):
     data: Optional[dict[str, Any]] = None
     pending_confirmation_id: Optional[str] = None
     error: Optional[str] = None
+
+
+class SynthesizeVoiceRequest(BaseModel):
+    text: str
+    persona: str = "uk_jarvis"
+

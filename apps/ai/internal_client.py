@@ -235,5 +235,16 @@ class InternalClient:
                     {"name": "Craft IPA", "quantity": 1, "price": 7.0, "line_total": 7.0},
                 ],
             },
+            "get_inventory": {
+                "branch_id": 8,
+                "total_items": 15,
+                "low_stock_count": 1,
+                "critical_count": 0,
+                "items": [
+                    {"id": 8, "sku_code": "PARMESAN", "name": "Parmesan grated", "on_hand": 1.8, "par_level": 2.0, "unit": "kg", "status": "LOW_STOCK", "is_low_stock": True},
+                    {"id": 1, "sku_code": "BEEF-PATTY", "name": "Beef patty 150g", "on_hand": 18.0, "par_level": 10.0, "unit": "kg", "status": "HEALTHY", "is_low_stock": False},
+                    {"id": 2, "sku_code": "BUN-BRIOCHE", "name": "Brioche bun", "on_hand": 46.0, "par_level": 40.0, "unit": "ea", "status": "HEALTHY", "is_low_stock": False},
+                ],
+            },
         }
         return {"ok": True, "data": fixtures.get(tool_name, {})}

@@ -173,6 +173,8 @@ export class AuthService {
         Permissions.REPORTS_READ,
         Permissions.STAFF_READ,
         Permissions.ITEMS_WRITE,
+        Permissions.INVENTORY_READ,
+        Permissions.INVENTORY_WRITE,
         'audit.read',
       );
     } else if (roleName === 'waiter') {

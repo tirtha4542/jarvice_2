@@ -122,6 +122,27 @@ TOOLS: dict[str, dict] = {
             },
         },
     },
+    "get_inventory": {
+        "required_permission": "inventory.read",
+        "risk_tier": "read_only",
+        "schema": {
+            "type": "function",
+            "function": {
+                "name": "get_inventory",
+                "description": "Get current restaurant inventory stock levels, par thresholds, and identify low stock or critical ingredients for this branch.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "low_stock_only": {
+                            "type": "boolean",
+                            "description": "If true, only return ingredients/SKUs that are at or below their par level.",
+                        }
+                    },
+                    "required": [],
+                },
+            },
+        },
+    },
 }
 
 

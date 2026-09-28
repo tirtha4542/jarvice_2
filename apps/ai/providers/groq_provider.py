@@ -1,7 +1,16 @@
 import json
-from groq import AsyncGroq
+import logging
+from groq import AsyncGroq, RateLimitError
 from ..config import settings
 from .base import ModelProvider, ProviderResponse, ToolCall
+
+logger = logging.getLogger(__name__)
+
+FALLBACK_MODELS = [
+    settings.groq_model,
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
 
 class GroqProvider(ModelProvider):
     def __init__(self) -> None:
@@ -14,33 +23,59 @@ class GroqProvider(ModelProvider):
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
 
-        resp = await self._client.chat.completions.create(
-            model=self._model,
-            messages=messages,
-            **kwargs,
-        )
-        choice = resp.choices[0].message
+        models_to_try = [self._model] + [m for m in FALLBACK_MODELS if m != self._model]
+        last_exc = None
 
-        tool_calls: list[ToolCall] | None = None
-        if getattr(choice, "tool_calls", None):
-            tool_calls = [
-                {
-                    "id": tc.id,
-                    "name": tc.function.name,
-                    "arguments": json.loads(tc.function.arguments or "{}"),
-                }
-                for tc in choice.tool_calls
-            ]
+        for model_name in models_to_try:
+            try:
+                resp = await self._client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    **kwargs,
+                )
+                choice = resp.choices[0].message
 
-        return {"role": "assistant", "content": choice.content, "tool_calls": tool_calls}
+                tool_calls: list[ToolCall] | None = None
+                if getattr(choice, "tool_calls", None):
+                    tool_calls = [
+                        {
+                            "id": tc.id,
+                            "name": tc.function.name,
+                            "arguments": json.loads(tc.function.arguments or "{}"),
+                        }
+                        for tc in choice.tool_calls
+                    ]
+
+                return {"role": "assistant", "content": choice.content, "tool_calls": tool_calls}
+            except RateLimitError as exc:
+                logger.warning("Groq model %s hit RateLimitError: %s. Trying fallback model...", model_name, exc)
+                last_exc = exc
+                continue
+
+        if last_exc:
+            raise last_exc
+        raise RuntimeError("No Groq models available")
 
     async def stream_generate(self, messages: list[dict]):
-        stream = await self._client.chat.completions.create(
-            model=self._model,
-            messages=messages,
-            stream=True,
-        )
-        async for chunk in stream:
-            content = chunk.choices[0].delta.content or ""
-            if content:
-                yield content
+        models_to_try = [self._model] + [m for m in FALLBACK_MODELS if m != self._model]
+        last_exc = None
+
+        for model_name in models_to_try:
+            try:
+                stream = await self._client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    stream=True,
+                )
+                async for chunk in stream:
+                    content = chunk.choices[0].delta.content or ""
+                    if content:
+                        yield content
+                return
+            except RateLimitError as exc:
+                logger.warning("Groq stream model %s hit RateLimitError: %s. Trying fallback...", model_name, exc)
+                last_exc = exc
+                continue
+
+        if last_exc:
+            raise last_exc

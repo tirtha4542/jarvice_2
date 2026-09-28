@@ -288,7 +288,12 @@ export class InternalService {
 
       case 'get_audit_events': {
         const logs = await this.prisma.audit_logs.findMany({
-          where: { branch_id: branchId },
+          where: {
+            OR: [
+              ...(branchId ? [{ branch_id: branchId }] : []),
+              { branch_id: null },
+            ],
+          },
           orderBy: { id: 'desc' },
           take: 10,
         });
@@ -297,13 +302,26 @@ export class InternalService {
           ok: true,
           data: {
             count: logs.length,
-            events: logs.map((log) => ({
-              id: log.id,
-              actor: log.actor_role,
-              event: log.event_type,
-              payload: log.payload,
-              time: log.created_at,
-            })),
+            events: logs.map((log) => {
+              const p: any = log.payload || {};
+              let summary = 'System event';
+              if (p.action) {
+                summary = `Action: ${p.action}`;
+              } else if (p.after?.count !== undefined) {
+                summary = `${p.after.count} items`;
+              } else if (typeof p.after === 'string') {
+                summary = p.after.slice(0, 100);
+              }
+              return {
+                id: log.id,
+                actor: log.actor_role,
+                event: log.event_type,
+                action: p.action || log.event_type,
+                status: p.authorizationResult || 'ALLOW',
+                summary,
+                time: log.created_at,
+              };
+            }),
           },
         };
       }
@@ -392,6 +410,44 @@ export class InternalService {
         };
       }
 
+      case 'get_inventory': {
+        const lowStockOnly = args.low_stock_only === true || args.lowStockOnly === true;
+        const skus = await this.prisma.inventory_skus.findMany({
+          where: { branch_id: branchId },
+          orderBy: { name: 'asc' },
+        });
+
+        const items = skus.map((item) => {
+          const onHand = Number(item.on_hand);
+          const parLevel = Number(item.par_level);
+          const isLowStock = onHand <= parLevel;
+          const isCritical = onHand <= parLevel * 0.5;
+          return {
+            id: item.id,
+            sku_code: item.sku_code,
+            name: item.name,
+            on_hand: onHand,
+            par_level: parLevel,
+            unit: item.unit,
+            status: isCritical ? 'CRITICAL' : isLowStock ? 'LOW_STOCK' : 'HEALTHY',
+            is_low_stock: isLowStock,
+          };
+        });
+
+        const filtered = lowStockOnly ? items.filter((i) => i.is_low_stock) : items;
+
+        return {
+          ok: true,
+          data: {
+            branch_id: branchId,
+            total_items: items.length,
+            low_stock_count: items.filter((i) => i.is_low_stock).length,
+            critical_count: items.filter((i) => i.status === 'CRITICAL').length,
+            items: filtered,
+          },
+        };
+      }
+
       default: {
         return {
           ok: false,
@@ -403,7 +459,7 @@ export class InternalService {
 
   /**
    * 4) POST /internal/tools/execute/confirm
-   * Second step of high-risk confirmation handshake
+   * Second step of confirmation handshake
    */
   async confirmTool(dto: ConfirmToolDto): Promise<ToolResult> {
     return {

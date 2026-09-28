@@ -6,7 +6,9 @@ export type OutboxEventType =
   | 'OrderReady'
   | 'OrderServed'
   | 'PaymentSettled'
-  | 'SessionClosed';
+  | 'SessionClosed'
+  | 'LowStockAlert'
+  | 'InventoryUpdated';
 
 export interface OutboxEvent<T = Record<string, any>> {
   id: string;

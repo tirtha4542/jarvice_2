@@ -13,6 +13,7 @@ import { KitchenModule } from './kitchen/kitchen.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { OutboxModule } from './outbox/outbox.module';
 import { PaymentsModule } from './payments/payments.module';
+import { InventoryModule } from './inventory/inventory.module';
 
 @Module({
   imports: [
@@ -30,6 +31,7 @@ import { PaymentsModule } from './payments/payments.module';
     OrdersModule,
     KitchenModule,
     PaymentsModule,
+    InventoryModule,
   ],
   providers: [
     {

@@ -227,9 +227,36 @@
             <span id="mgr-kpi-audit" class="kpi-value">--</span>
             <span class="kpi-sub">Outbox events recorded</span>
           </div>
+          <div class="kpi-card card" id="mgr-kpi-inventory-card">
+            <span class="kpi-title">Low Stock Alerts</span>
+            <span id="mgr-kpi-low-stock" class="kpi-value text-warning">--</span>
+            <span class="kpi-sub" id="mgr-kpi-low-stock-sub">Healthy inventory</span>
+          </div>
         </div>
 
         <div class="manager-grid-layout">
+          <!-- Live Inventory & Realtime Stock Alerts -->
+          <div class="card manager-section manager-full-span" id="mgr-inventory-section">
+            <div class="card-header">
+              <div style="display: flex; align-items: center; gap: 0.75rem;">
+                <h3 style="margin: 0;">📦 Live Inventory & Stock Alerts</h3>
+                <span class="badge badge-warning" id="mgr-inventory-badge" style="display: none;">0 Low Stock</span>
+              </div>
+              <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+                <div class="inventory-filters">
+                  <button type="button" class="btn btn-sm btn-outline active" id="btn-inv-all" onclick="filterManagerInventory('all')">All SKUs</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btn-inv-low" onclick="filterManagerInventory('low')">⚠️ Low Stock Only</button>
+                  <button type="button" class="btn btn-sm btn-outline" id="btn-inv-healthy" onclick="filterManagerInventory('healthy')">Healthy</button>
+                </div>
+                <button class="btn btn-sm btn-primary" onclick="openAddInventoryModal()">➕ Add Inventory</button>
+                <button class="btn btn-sm btn-secondary" onclick="loadManagerInventory()">Refresh Stock</button>
+              </div>
+            </div>
+            <div id="mgr-inventory-grid" class="inventory-items-grid">
+              <!-- Rendered via JS -->
+            </div>
+          </div>
+
           <!-- Floor Tables Overview -->
           <div class="card manager-section">
             <div class="card-header">
@@ -559,6 +586,80 @@
 
   </main>
 
+  <!-- Human-in-the-Loop Stock Confirmation Modal -->
+  <div id="hitl-confirm-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content card" style="max-width: 480px; padding: 1.5rem; position: relative;">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
+        <div style="display: flex; align-items: center; gap: 0.6rem;">
+          <span style="font-size: 1.6rem;">🛡️</span>
+          <div>
+            <h3 style="margin: 0; font-size: 1.15rem; font-weight: 700;">Human-in-the-Loop Verification</h3>
+            <span class="subtext" style="font-size: 0.75rem; color: #f59e0b;">Security Checkpoint: Database Mutation</span>
+          </div>
+        </div>
+        <button class="btn-close" onclick="closeHitlModal()">&times;</button>
+      </div>
+
+      <p class="subtext" style="line-height: 1.4; margin-bottom: 1rem;">
+        To prevent unintended database writes or LLM mistakes, please verify this inventory adjustment before committing it to PostgreSQL:
+      </p>
+
+      <div class="hitl-preview-box" id="hitl-preview-box">
+        <!-- Rendered via JS -->
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 1.25rem;">
+        <button type="button" class="btn btn-outline btn-sm" onclick="closeHitlModal()">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-hitl-confirm" onclick="executeHitlConfirm()">
+          ✓ Authorize & Commit Write
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manager Add Inventory Form Modal -->
+  <div id="add-inventory-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content card" style="max-width: 440px; padding: 1.5rem; position: relative;">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
+        <div style="display: flex; align-items: center; gap: 0.5rem;">
+          <span style="font-size: 1.5rem;">📦</span>
+          <h3 style="margin: 0; font-size: 1.15rem; font-weight: 700;">Add Inventory / Restock</h3>
+        </div>
+        <button class="btn-close" onclick="closeAddInventoryModal()">&times;</button>
+      </div>
+
+      <p class="subtext" style="line-height: 1.4; margin-bottom: 1rem;">
+        Select an ingredient and enter the quantity to add to database stock:
+      </p>
+
+      <form id="add-inventory-form" onsubmit="submitAddInventoryForm(event)">
+        <div class="form-group" style="margin-bottom: 0.85rem;">
+          <label class="form-label" style="display: block; margin-bottom: 0.35rem; font-size: 0.82rem;">Select Ingredient SKU:</label>
+          <select id="add-inv-sku-select" class="form-input" style="width: 100%; padding: 0.55rem; background: var(--bg-input); border: 1px solid var(--border-color); color: #fff; border-radius: var(--radius-sm);" onchange="onAddInventorySkuChange()">
+            <!-- Injected via JS -->
+          </select>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0.85rem;">
+          <label class="form-label" style="display: block; margin-bottom: 0.35rem; font-size: 0.82rem;">Quantity to Add:</label>
+          <div style="display: flex; gap: 0.5rem; align-items: center;">
+            <input type="number" id="add-inv-qty" step="any" min="0.1" required class="form-input" placeholder="e.g. 5" style="flex: 1; padding: 0.55rem; background: var(--bg-input); border: 1px solid var(--border-color); color: #fff; border-radius: var(--radius-sm);">
+            <span id="add-inv-unit" style="font-weight: 600; color: var(--text-muted); min-width: 35px;">kg</span>
+          </div>
+        </div>
+
+        <div id="add-inv-preview-info" style="margin-bottom: 1rem; font-size: 0.8rem; background: rgba(255,255,255,0.03); padding: 0.6rem; border-radius: 6px; border: 1px solid rgba(255,255,255,0.06);">
+          <!-- Injected via JS -->
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 0.75rem;">
+          <button type="button" class="btn btn-outline btn-sm" onclick="closeAddInventoryModal()">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Review & Authorize...</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- ======================================================== -->
   <!-- Moveable Floating JARVIS Robot Assistant (Bottom Right)  -->
   <!-- ======================================================== -->
@@ -573,6 +674,9 @@
       <div class="jarvis-holo-base">
         <div class="jarvis-holo-ring"></div>
         <div class="jarvis-holo-glow"></div>
+      </div>
+      <div class="jarvis-floating-mic-badge" onclick="event.stopPropagation(); quickStartVoiceChat();" title="Talk to JARVIS using Voice">
+        <span>🎙️</span>
       </div>
     </div>
     <div class="jarvis-drag-pill" title="Drag to reposition">
@@ -595,9 +699,27 @@
             <p id="jarvis-role-subtitle" class="subtext">Powered by Groq Free Model (openai/gpt-oss-120b)</p>
           </div>
         </div>
-        <div style="display: flex; align-items: center; gap: 0.6rem;">
+        <div style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
+          <!-- Human Voice Persona Selector -->
+          <div class="voice-persona-picker" title="Choose Human Voice Persona">
+            <select id="jarvis-voice-persona-select" class="form-input voice-persona-select" onchange="onVoicePersonaChange()">
+              <option value="uk_jarvis">🎩 British JARVIS (Cultured & Calm)</option>
+              <option value="us_guy">🎙️ Ryan / Guy (Natural Studio Male)</option>
+              <option value="natural_female">👩 Jenny / Sonia (Warm Natural Female)</option>
+              <option value="auto_best" selected>⚡ Auto Best Neural Voice</option>
+            </select>
+          </div>
+
+          <button type="button" id="jarvis-voice-mode-btn" class="btn btn-sm btn-outline voice-mode-toggle" onclick="toggleJarvisVoiceMode()" title="Toggle hands-free Voice Mode">
+            <span class="voice-mode-dot"></span>
+            <span class="voice-mode-icon">🎙️</span>
+            <span id="voice-mode-label">Voice Mode: OFF</span>
+          </button>
+          <button type="button" id="jarvis-stop-speaking-btn" class="btn btn-sm btn-danger stop-speaking-btn" onclick="stopJarvisVoice()" style="display: none;" title="Stop JARVIS Voice Output">
+            ⏹️ Stop Speaking
+          </button>
           <button class="btn btn-outline btn-sm" onclick="clearCurrentRoleChat()" title="Start fresh conversation for this role">✨ New Chat</button>
-          <button class="btn-close" onclick="toggleJarvisModal()">&times;</button>
+          <button class="btn-close" onclick="closeJarvisModal()" title="Close JARVIS (Stops Voice)">&times;</button>
         </div>
       </div>
 
@@ -625,18 +747,43 @@
         </div>
       </div>
 
+      <!-- Live Voice Status & Waveform Indicator -->
+      <div id="jarvis-voice-indicator" class="jarvis-voice-status-bar" style="display: none;">
+        <div class="voice-status-content">
+          <div class="voice-wave-container">
+            <span class="wave-bar"></span>
+            <span class="wave-bar"></span>
+            <span class="wave-bar"></span>
+            <span class="wave-bar"></span>
+            <span class="wave-bar"></span>
+          </div>
+          <span id="jarvis-voice-status-text" class="voice-status-text">Listening... Speak into your microphone</span>
+        </div>
+        <button type="button" class="btn-cancel-voice" onclick="cancelVoiceListening()" title="Cancel voice input">&times;</button>
+      </div>
+
       <!-- Chat Input -->
       <div class="chat-input-bar">
+        <button type="button" id="jarvis-mic-btn" class="btn-voice-mic" onclick="toggleVoiceInput()" title="Speak to JARVIS (Microphone Voice Input)">
+          <span class="mic-pulse-ring"></span>
+          <span class="mic-icon">🎙️</span>
+        </button>
         <input 
           type="text" 
           id="jarvis-input" 
-          placeholder="Ask JARVIS something based on your role..." 
+          placeholder="Ask JARVIS or tap 🎙️ to speak..." 
           onkeydown="onJarvisInputKey(event)"
         >
-        <button class="btn btn-primary" onclick="sendJarvisMessage()">Send</button>
+        <button type="button" id="jarvis-send-btn" class="btn btn-primary" onclick="sendJarvisMessage()">Send</button>
       </div>
     </div>
   </div>
+
+  <!-- JARVIS Cloud Neural Audio Player (Option 2: Microsoft Edge-TTS) -->
+  <audio id="jarvis-neural-audio" preload="none" style="display: none;"></audio>
+
+  <!-- Realtime Toast Notifications -->
+  <div id="realtime-toast-container" class="toast-container"></div>
 
   <script src="/app.js"></script>
 </body>

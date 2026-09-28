@@ -25,6 +25,8 @@ let state = {
     token: null,
     actor: null,
     employee: null,
+    inventory: [],
+    inventoryFilter: 'all',
   },
 
   waiter: {
@@ -89,6 +91,24 @@ let state = {
     kitchen: 'sess_ktc_' + Math.random().toString(36).substring(2, 9),
     cashier: 'sess_csh_' + Math.random().toString(36).substring(2, 9),
   },
+
+  voice: {
+    enabled: false,
+    isListening: false,
+    isSpeaking: false,
+    recognition: null,
+    lastInputWasVoice: false,
+    persona: localStorage.getItem('tavonza_jarvis_voice_persona') || 'uk_jarvis',
+    speed: 0.98,
+    pitch: 1.0,
+    queue: [],
+    isQueueRunning: false,
+    mediaRecorder: null,
+    audioChunks: [],
+    mediaStream: null,
+    useCloudVoice: true,
+  },
+  jarvisIsProcessing: false,
 };
 
 // ============================================================
@@ -120,6 +140,7 @@ function getCustomerTableSessionId(tableCode) {
 // ============================================================
 document.addEventListener('DOMContentLoaded', async () => {
   setupSSE();
+  initVoiceEngine();
   await loadPublicMenu();
   await loadBranchTables();
   await initCustomerSession();
@@ -223,7 +244,23 @@ function handleRealtimeEvent(event) {
   console.log('[Realtime SSE Received]:', event);
 
   // Auto-refresh active views on realtime state changes
-  if (state.currentPortal === 'customer') {
+  if (event.type === 'LowStockAlert' || event.eventType === 'LowStockAlert') {
+    showRealtimeLowStockToast(event.payload);
+    if (state.currentPortal === 'manager' && state.manager.token) {
+      loadManagerInventory();
+    }
+  } else if (event.type === 'InventoryUpdated' || event.eventType === 'InventoryUpdated') {
+    const p = event.payload;
+    if (p && (!pendingHitlAction || pendingHitlAction.skuId !== p.sku_id)) {
+      const isLow = p.is_low_stock;
+      const statusTitle = isLow ? '⚠️ Stock Alert • Below Par' : '📦 Stock Restocked Alert';
+      const statusMsg = `${escapeHtml(p.name)} restocked +${p.adjustment} ${p.unit}. Total: ${p.new_on_hand} ${p.unit} (Par: ${p.par_level} ${p.unit})${isLow ? ' - Below par!' : ' - Healthy ✅'}`;
+      showToastNotification(isLow ? 'warning' : 'success', statusTitle, statusMsg);
+    }
+    if (state.currentPortal === 'manager' && state.manager.token) {
+      loadManagerInventory();
+    }
+  } else if (state.currentPortal === 'customer') {
     refreshCustomerOrders();
   } else if (state.currentPortal === 'manager' && state.manager.token) {
     loadManagerData();
@@ -687,6 +724,9 @@ async function loadManagerData() {
     document.getElementById('mgr-kpi-kitchen').textContent = kitchenData.items?.length || 0;
     document.getElementById('mgr-kpi-audit').textContent = '95+ Live';
 
+    // Fetch and render inventory
+    await loadManagerInventory();
+
     // Render Dining Room Floor Map
     const tablesContainer = document.getElementById('mgr-tables-grid');
     tablesContainer.innerHTML = tables
@@ -821,6 +861,413 @@ async function closeTableSession(sessionId) {
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
+}
+
+// ------------------------------------------------------------
+// Manager Inventory & Low Stock Alerts
+// ------------------------------------------------------------
+async function loadManagerInventory() {
+  if (!state.manager.token) return;
+
+  try {
+    const res = await fetch(`${API_BASE}/inventory`, {
+      headers: { Authorization: `Bearer ${state.manager.token}` },
+    });
+
+    if (!res.ok) return;
+
+    const data = await res.json();
+    state.manager.inventory = data.items || [];
+
+    // Update KPI Card
+    const kpiLowStockEl = document.getElementById('mgr-kpi-low-stock');
+    const kpiLowStockSub = document.getElementById('mgr-kpi-low-stock-sub');
+    const badgeEl = document.getElementById('mgr-inventory-badge');
+
+    if (kpiLowStockEl) {
+      if (data.low_stock_count > 0) {
+        kpiLowStockEl.textContent = `${data.low_stock_count} Alert${data.low_stock_count > 1 ? 's' : ''}`;
+        kpiLowStockEl.className = 'kpi-value text-danger';
+        if (kpiLowStockSub) kpiLowStockSub.textContent = `${data.critical_count} critical • restock needed`;
+        if (badgeEl) {
+          badgeEl.textContent = `${data.low_stock_count} Low Stock`;
+          badgeEl.className = data.critical_count > 0 ? 'badge badge-danger' : 'badge badge-warning';
+          badgeEl.style.display = 'inline-block';
+        }
+      } else {
+        kpiLowStockEl.textContent = 'All Healthy';
+        kpiLowStockEl.className = 'kpi-value text-success';
+        if (kpiLowStockSub) kpiLowStockSub.textContent = 'All 15 SKUs above par level';
+        if (badgeEl) badgeEl.style.display = 'none';
+      }
+    }
+
+    renderManagerInventory();
+  } catch (err) {
+    console.error('Failed to load inventory:', err);
+  }
+}
+
+function filterManagerInventory(filter) {
+  state.manager.inventoryFilter = filter;
+  ['all', 'low', 'healthy'].forEach((f) => {
+    const btn = document.getElementById(`btn-inv-${f}`);
+    if (btn) btn.classList.toggle('active', f === filter);
+  });
+  renderManagerInventory();
+}
+
+function renderManagerInventory() {
+  const container = document.getElementById('mgr-inventory-grid');
+  if (!container) return;
+
+  let items = state.manager.inventory || [];
+  if (state.manager.inventoryFilter === 'low') {
+    items = items.filter((i) => i.is_low_stock);
+  } else if (state.manager.inventoryFilter === 'healthy') {
+    items = items.filter((i) => !i.is_low_stock);
+  }
+
+  if (items.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state" style="grid-column: 1 / -1; padding: 2rem;">
+        <div class="empty-icon">✅</div>
+        <h4>No ${state.manager.inventoryFilter === 'low' ? 'Low Stock' : ''} SKUs</h4>
+        <p class="subtext">All items in this category are in good standing.</p>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = items
+    .map((item) => {
+      const pct = Math.min(100, Math.round((item.on_hand / Math.max(1, item.par_level)) * 100));
+      const cardClass = item.status === 'CRITICAL' ? 'critical' : item.is_low_stock ? 'low-stock' : '';
+      const badgeClass =
+        item.status === 'CRITICAL'
+          ? 'badge-danger'
+          : item.is_low_stock
+          ? 'badge-warning'
+          : 'badge-success';
+
+      const progressFillClass =
+        item.status === 'CRITICAL' ? 'critical' : item.is_low_stock ? 'low' : 'healthy';
+
+      return `
+        <div class="inventory-card card ${cardClass}">
+          <div class="inv-card-header">
+            <div>
+              <span class="inv-sku-code">${escapeHtml(item.sku_code)}</span>
+              <h4 class="inv-name">${escapeHtml(item.name)}</h4>
+            </div>
+            <span class="badge ${badgeClass}">${item.status.replace('_', ' ')}</span>
+          </div>
+
+          <div class="inv-stock-stats">
+            <div>
+              <span class="inv-on-hand">${item.on_hand}</span>
+              <span class="inv-unit">${item.unit}</span>
+            </div>
+            <span class="inv-par-level">Par: <strong>${item.par_level} ${item.unit}</strong></span>
+          </div>
+
+          <div class="inv-progress-track">
+            <div class="inv-progress-fill ${progressFillClass}" style="width: ${pct}%;"></div>
+          </div>
+
+          <div class="inv-card-actions">
+            <button type="button" class="inv-btn-quick-restock" onclick="requestRestockSku(${item.id}, '${escapeHtml(item.name)}', '${item.unit}', 5)">
+              +5 ${item.unit}
+            </button>
+            <button type="button" class="inv-btn-quick-restock" onclick="requestRestockSku(${item.id}, '${escapeHtml(item.name)}', '${item.unit}', 10)">
+              +10 ${item.unit}
+            </button>
+            <button type="button" class="inv-btn-custom" onclick="customRestockSku(${item.id}, '${escapeHtml(item.name)}', '${item.unit}')">
+              Custom...
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+// ------------------------------------------------------------
+// Human-in-the-Loop (HITL) Stock Confirmation Handshake
+// ------------------------------------------------------------
+let pendingHitlAction = null;
+
+function requestRestockSku(skuId, skuName, unit, amount) {
+  if (!state.manager.token) return;
+
+  const sku = state.manager.inventory.find((i) => i.id === skuId);
+  const currentOnHand = sku ? Number(sku.on_hand) : 0;
+  const parLevel = sku ? Number(sku.par_level) : 0;
+  const newOnHand = Number((currentOnHand + amount).toFixed(3));
+
+  pendingHitlAction = {
+    skuId,
+    skuName,
+    unit,
+    amount,
+    currentOnHand,
+    newOnHand,
+    parLevel,
+  };
+
+  const previewEl = document.getElementById('hitl-preview-box');
+  if (previewEl) {
+    const isNowHealthy = newOnHand > parLevel;
+    previewEl.innerHTML = `
+      <div class="hitl-row"><span>Target Ingredient:</span> <strong>${escapeHtml(skuName)}</strong></div>
+      <div class="hitl-row"><span>Current Database Stock:</span> <strong>${currentOnHand} ${unit}</strong></div>
+      <div class="hitl-row"><span>Proposed Adjustment:</span> <strong style="color: #10b981;">+${amount} ${unit}</strong></div>
+      <div class="hitl-row"><span>Par Minimum Level:</span> <span>${parLevel} ${unit}</span></div>
+      <div class="hitl-row highlight">
+        <span>Resulting Database Stock:</span>
+        <strong style="color: ${isNowHealthy ? '#10b981' : '#f59e0b'}; font-size: 1.15rem;">${newOnHand} ${unit} ${isNowHealthy ? '✅' : '⚠️'}</strong>
+      </div>
+      <div class="hitl-row" style="margin-top: 0.5rem; font-size: 0.78rem; color: var(--text-muted); border-top: 1px solid rgba(255,255,255,0.06); padding-top: 0.4rem;">
+        <span>Security Checkpoint:</span>
+        <span class="hitl-confirm-badge">Authorized by: ${escapeHtml(state.manager.actor?.full_name || 'Sofia Alvarez')} (General Manager)</span>
+      </div>
+    `;
+  }
+
+  const modal = document.getElementById('hitl-confirm-modal');
+  if (modal) modal.style.display = 'flex';
+}
+
+function closeHitlModal() {
+  pendingHitlAction = null;
+  const modal = document.getElementById('hitl-confirm-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function executeHitlConfirm() {
+  if (!pendingHitlAction || !state.manager.token) {
+    closeHitlModal();
+    return;
+  }
+
+  const { skuId, skuName, unit, amount, currentOnHand, newOnHand, parLevel } = pendingHitlAction;
+  const btn = document.getElementById('btn-hitl-confirm');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Writing to database...';
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/inventory/${skuId}/restock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${state.manager.token}`,
+      },
+      body: JSON.stringify({ quantity: amount }),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Restock failed');
+    }
+
+    const data = await res.json();
+    closeHitlModal();
+
+    // Trigger realtime manager alert toast
+    const isNowHealthy = newOnHand > parLevel;
+    const alertTitle = isNowHealthy ? '📦 Inventory Restocked & Healthy' : '⚠️ Inventory Added • Low Stock Warning';
+    const alertMsg = isNowHealthy
+      ? `Successfully added +${amount} ${unit} to ${skuName}. New stock: ${newOnHand} ${unit} (Par: ${parLevel} ${unit}). Stock level is now HEALTHY! ✅`
+      : `Added +${amount} ${unit} to ${skuName}. New stock: ${newOnHand} ${unit} remains at or below par level (${parLevel} ${unit}). Please re-order soon. ⚠️`;
+
+    showToastNotification(isNowHealthy ? 'success' : 'warning', alertTitle, alertMsg);
+    await loadManagerInventory();
+  } catch (err) {
+    alert(`Write Error: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '✓ Authorize & Commit Write';
+    }
+  }
+}
+
+// ------------------------------------------------------------
+// Add Inventory Form Modal Handlers
+// ------------------------------------------------------------
+function openAddInventoryModal() {
+  if (!state.manager.token) {
+    alert('Please sign in as General Manager to access inventory restock.');
+    return;
+  }
+
+  const selectEl = document.getElementById('add-inv-sku-select');
+  if (!selectEl) return;
+
+  const items = state.manager.inventory || [];
+  if (items.length === 0) {
+    alert('No inventory SKUs loaded. Please refresh stock list.');
+    return;
+  }
+
+  selectEl.innerHTML = items
+    .map(
+      (item) => `
+      <option value="${item.id}" ${item.is_low_stock ? 'selected' : ''}>
+        ${escapeHtml(item.name)} (${item.sku_code}) - Stock: ${item.on_hand} ${item.unit} ${item.is_low_stock ? '⚠️ LOW' : '✅'}
+      </option>
+    `
+    )
+    .join('');
+
+  onAddInventorySkuChange();
+
+  const qtyInput = document.getElementById('add-inv-qty');
+  if (qtyInput) qtyInput.value = '5';
+
+  const modal = document.getElementById('add-inventory-modal');
+  if (modal) modal.style.display = 'flex';
+}
+
+function closeAddInventoryModal() {
+  const modal = document.getElementById('add-inventory-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+function onAddInventorySkuChange() {
+  const selectEl = document.getElementById('add-inv-sku-select');
+  if (!selectEl) return;
+
+  const skuId = parseInt(selectEl.value, 10);
+  const sku = (state.manager.inventory || []).find((i) => i.id === skuId);
+  const unitEl = document.getElementById('add-inv-unit');
+  const previewInfo = document.getElementById('add-inv-preview-info');
+
+  if (sku) {
+    if (unitEl) unitEl.textContent = sku.unit;
+    if (previewInfo) {
+      previewInfo.innerHTML = `
+        <div style="display: flex; justify-content: space-between; margin-bottom: 0.25rem;">
+          <span>Current In Stock:</span>
+          <strong>${sku.on_hand} ${sku.unit}</strong>
+        </div>
+        <div style="display: flex; justify-content: space-between; margin-bottom: 0.25rem;">
+          <span>Target Par Level:</span>
+          <strong>${sku.par_level} ${sku.unit}</strong>
+        </div>
+        <div style="display: flex; justify-content: space-between;">
+          <span>Current Health Status:</span>
+          <span style="font-weight: 700; color: ${sku.is_low_stock ? '#f59e0b' : '#10b981'};">
+            ${sku.is_low_stock ? '⚠️ Low Stock Warning' : '✅ Healthy Level'}
+          </span>
+        </div>
+      `;
+    }
+  }
+}
+
+function submitAddInventoryForm(event) {
+  if (event && event.preventDefault) event.preventDefault();
+
+  const selectEl = document.getElementById('add-inv-sku-select');
+  const qtyInput = document.getElementById('add-inv-qty');
+  if (!selectEl || !qtyInput) return;
+
+  const skuId = parseInt(selectEl.value, 10);
+  const qty = parseFloat(qtyInput.value);
+
+  if (isNaN(qty) || qty <= 0) {
+    alert('Please enter a valid positive quantity to add.');
+    return;
+  }
+
+  const sku = (state.manager.inventory || []).find((i) => i.id === skuId);
+  if (!sku) {
+    alert('Selected ingredient not found.');
+    return;
+  }
+
+  closeAddInventoryModal();
+  // Open the Human-in-the-Loop confirmation modal alert before committing write to PostgreSQL
+  requestRestockSku(sku.id, sku.name, sku.unit, qty);
+}
+
+function customRestockSku(skuId, skuName, unit) {
+  const input = prompt(`Enter restock quantity to ADD for "${skuName}" (in ${unit}):`, '10');
+  if (!input) return;
+
+  const amount = parseFloat(input.trim());
+  if (isNaN(amount) || amount <= 0) {
+    alert('Please enter a valid positive number.');
+    return;
+  }
+
+  requestRestockSku(skuId, skuName, unit, amount);
+}
+
+function showRealtimeLowStockToast(payload) {
+  const container = document.getElementById('realtime-toast-container');
+  if (!container) return;
+
+  const toastId = 'toast_' + Date.now();
+  const severity = payload.severity === 'CRITICAL' ? 'critical' : 'warning';
+  const icon = payload.severity === 'CRITICAL' ? '🚨' : '⚠️';
+
+  const toastHtml = `
+    <div id="${toastId}" class="realtime-toast ${severity}">
+      <div class="toast-icon">${icon}</div>
+      <div class="toast-body">
+        <div class="toast-title">${payload.severity === 'CRITICAL' ? 'CRITICAL LOW STOCK' : 'Low Stock Warning'}</div>
+        <div class="toast-message">
+          <strong>${escapeHtml(payload.name)}</strong> is down to <strong>${payload.on_hand} ${payload.unit}</strong> (Par Level: ${payload.par_level} ${payload.unit}).
+        </div>
+      </div>
+      <button class="toast-close-btn" onclick="document.getElementById('${toastId}')?.remove()">&times;</button>
+    </div>
+  `;
+
+  container.insertAdjacentHTML('beforeend', toastHtml);
+
+  // Auto-remove after 8 seconds
+  setTimeout(() => {
+    const el = document.getElementById(toastId);
+    if (el) {
+      el.style.opacity = '0';
+      el.style.transform = 'translateX(100%)';
+      setTimeout(() => el.remove(), 350);
+    }
+  }, 8000);
+}
+
+function showToastNotification(type, title, message) {
+  const container = document.getElementById('realtime-toast-container');
+  if (!container) return;
+
+  const toastId = 'toast_' + Date.now();
+  const icon = type === 'success' ? '✅' : type === 'warning' ? '⚠️' : 'ℹ️';
+
+  const toastHtml = `
+    <div id="${toastId}" class="realtime-toast ${type}">
+      <div class="toast-icon">${icon}</div>
+      <div class="toast-body">
+        <div class="toast-title">${escapeHtml(title)}</div>
+        <div class="toast-message">${escapeHtml(message)}</div>
+      </div>
+      <button class="toast-close-btn" onclick="document.getElementById('${toastId}')?.remove()">&times;</button>
+    </div>
+  `;
+
+  container.insertAdjacentHTML('beforeend', toastHtml);
+
+  setTimeout(() => {
+    const el = document.getElementById(toastId);
+    if (el) {
+      el.style.opacity = '0';
+      setTimeout(() => el.remove(), 350);
+    }
+  }, 5000);
 }
 
 // ============================================================
@@ -1164,10 +1611,11 @@ function updateJarvisContext() {
         ? `${actorName} (General Manager • Branch #${state.branchId})`
         : 'Manager (Not Authenticated • Sign in for Executive Tools)';
     }
-    if (toolsBadge) toolsBadge.textContent = 'get_branch_summary, get_audit_events, get_table_status, get_order_status, get_menu, get_kitchen_queue, get_table_bill';
-    if (inputEl) inputEl.placeholder = 'Ask about branch metrics, tables occupancy, audit logs, kitchen queue, or bills...';
+    if (toolsBadge) toolsBadge.textContent = 'get_inventory, get_branch_summary, get_audit_events, get_table_status, get_order_status, get_menu, get_kitchen_queue, get_table_bill';
+    if (inputEl) inputEl.placeholder = 'Ask about branch metrics, inventory levels, low stock alerts, audit logs, or bills...';
     if (promptsBar) {
       promptsBar.innerHTML = `
+        <button class="quick-prompt-pill" onclick="sendJarvisPrompt('Which inventory ingredients are running low on stock and need restocking?')">⚠️ Low Stock Alerts?</button>
         <button class="quick-prompt-pill" onclick="sendJarvisPrompt('Give me the branch summary and table occupancy numbers.')">Branch Summary & Tables</button>
         <button class="quick-prompt-pill" onclick="sendJarvisPrompt('What are the latest system audit events?')">Latest Audit Events</button>
         <button class="quick-prompt-pill" onclick="sendJarvisPrompt('What is the current status of Table T1?')">Status of Table T1</button>
@@ -1269,7 +1717,14 @@ function renderJarvisChatHistory() {
         return `
           <div class="chat-msg jarvis-msg">
             <div class="msg-avatar"><img src="/images/jarvis_robot_head.png" alt="JARVIS" class="jarvis-avatar-img"></div>
-            <div class="msg-body">${formatMarkdownReply(msg.content)}</div>
+            <div class="msg-body">
+              ${formatMarkdownReply(msg.content)}
+              <div class="jarvis-msg-actions">
+                <button type="button" class="jarvis-replay-audio-btn" onclick="speakMessageText(this)" data-text="${escapeHtml(msg.content)}" title="Listen to this message">
+                  🔊 Listen
+                </button>
+              </div>
+            </div>
           </div>
         `;
       }
@@ -1310,14 +1765,98 @@ function clearCurrentRoleChat() {
   renderJarvisChatHistory();
 }
 
+let jarvisAbortController = null;
+
+/**
+ * Prevents user from entering or submitting another command while JARVIS is actively executing.
+ * Disables input, changes placeholder, disables buttons, and shows busy state.
+ */
+function setJarvisProcessingState(isProcessing) {
+  state.jarvisIsProcessing = isProcessing;
+
+  const input = document.getElementById('jarvis-input');
+  const sendBtn = document.getElementById('jarvis-send-btn');
+  const micBtn = document.getElementById('jarvis-mic-btn');
+  const quickPrompts = document.getElementById('jarvis-quick-prompts');
+
+  if (input) {
+    input.disabled = isProcessing;
+    if (isProcessing) {
+      input.placeholder = '⏳ JARVIS is executing command... Please wait.';
+    } else {
+      input.placeholder = 'Ask JARVIS or tap 🎙️ to speak...';
+      const modal = document.getElementById('jarvis-modal');
+      if (modal && modal.classList.contains('open')) {
+        setTimeout(() => input.focus(), 60);
+      }
+    }
+  }
+
+  if (sendBtn) {
+    sendBtn.disabled = isProcessing;
+    if (isProcessing) {
+      sendBtn.innerHTML = '⏳ Thinking...';
+    } else {
+      sendBtn.innerHTML = 'Send';
+    }
+  }
+
+  if (micBtn) {
+    micBtn.disabled = isProcessing;
+    micBtn.style.opacity = isProcessing ? '0.4' : '';
+    micBtn.style.pointerEvents = isProcessing ? 'none' : '';
+  }
+
+  if (quickPrompts) {
+    if (isProcessing) {
+      quickPrompts.classList.add('is-busy');
+    } else {
+      quickPrompts.classList.remove('is-busy');
+    }
+  }
+}
+
+/**
+ * Closes JARVIS modal and immediately kills any active speech, mic listening, and in-flight stream.
+ */
+function closeJarvisModal() {
+  const modal = document.getElementById('jarvis-modal');
+  if (modal) {
+    modal.classList.remove('open');
+  }
+
+  // 1. Immediately abort any in-flight LLM stream fetch
+  if (jarvisAbortController) {
+    try {
+      jarvisAbortController.abort();
+    } catch (e) {}
+    jarvisAbortController = null;
+  }
+
+  // 2. Immediately stop any active speech synthesis audio
+  stopJarvisVoice();
+
+  // 3. Immediately cancel microphone listening
+  cancelVoiceListening();
+
+  // 4. Release UI lock
+  setJarvisProcessingState(false);
+}
+
 function toggleJarvisModal() {
   const modal = document.getElementById('jarvis-modal');
-  modal.classList.toggle('open');
-  if (modal.classList.contains('open')) {
+  if (!modal) return;
+  const willOpen = !modal.classList.contains('open');
+  if (willOpen) {
+    modal.classList.add('open');
     updateJarvisContext();
     renderJarvisChatHistory();
     const input = document.getElementById('jarvis-input');
-    if (input) input.focus();
+    if (input && !state.jarvisIsProcessing) {
+      setTimeout(() => input.focus(), 60);
+    }
+  } else {
+    closeJarvisModal();
   }
 }
 
@@ -1443,24 +1982,39 @@ function initMoveableJarvisWidget() {
 
 function onModalBackdropClick(event) {
   if (event.target.id === 'jarvis-modal') {
-    toggleJarvisModal();
+    closeJarvisModal();
   }
 }
 
 function sendJarvisPrompt(text) {
-  document.getElementById('jarvis-input').value = text;
+  if (state.jarvisIsProcessing) {
+    showToastNotification('info', 'JARVIS Busy', 'Please wait for the current command to complete.');
+    return;
+  }
+  const input = document.getElementById('jarvis-input');
+  if (input) input.value = text;
   sendJarvisMessage();
 }
 
 function onJarvisInputKey(e) {
   if (e.key === 'Enter') {
+    e.preventDefault();
+    if (state.jarvisIsProcessing) {
+      return;
+    }
     sendJarvisMessage();
   }
 }
 
 async function sendJarvisMessage() {
+  // Prevent concurrent execution while a command is actively running
+  if (state.jarvisIsProcessing) {
+    console.warn('JARVIS is already executing a command. Concurrent input blocked.');
+    return;
+  }
+
   const input = document.getElementById('jarvis-input');
-  const message = input.value.trim();
+  const message = input ? input.value.trim() : '';
   if (!message) return;
 
   const currentRole = state.currentPortal;
@@ -1516,30 +2070,44 @@ async function sendJarvisMessage() {
     sessionId = state.roleSessionIds[currentRole];
   }
 
+  // Lock UI so user cannot enter or submit another command simultaneously
+  setJarvisProcessingState(true);
+
   // 1. Add user message to active role/table history & render to DOM
   chatHistory.push({ role: 'user', content: message });
-  messagesContainer.innerHTML += `
-    <div class="chat-msg user-msg">
-      <div class="msg-body">${escapeHtml(message)}</div>
-    </div>
-  `;
-  input.value = '';
-  messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  if (messagesContainer) {
+    messagesContainer.innerHTML += `
+      <div class="chat-msg user-msg">
+        <div class="msg-body">${escapeHtml(message)}</div>
+      </div>
+    `;
+    input.value = '';
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  }
 
   // 2. Add assistant thinking / streaming placeholder
   const assistantMsgId = 'assistant_msg_' + Date.now();
-  messagesContainer.innerHTML += `
-    <div id="${assistantMsgId}" class="chat-msg jarvis-msg">
-      <div class="msg-avatar"><img src="/images/jarvis_robot_head.png" alt="JARVIS" class="jarvis-avatar-img"></div>
-      <div class="msg-body"><span class="streaming-status"><em>JARVIS is consulting tools & reasoning...</em></span><span class="streaming-cursor"></span></div>
-    </div>
-  `;
-  messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  if (messagesContainer) {
+    messagesContainer.innerHTML += `
+      <div id="${assistantMsgId}" class="chat-msg jarvis-msg">
+        <div class="msg-avatar"><img src="/images/jarvis_robot_head.png" alt="JARVIS" class="jarvis-avatar-img"></div>
+        <div class="msg-body"><span class="streaming-status"><em>JARVIS is consulting tools & reasoning...</em></span><span class="streaming-cursor"></span></div>
+      </div>
+    `;
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  }
 
   const assistantMsgEl = document.getElementById(assistantMsgId);
-  const msgBodyEl = assistantMsgEl.querySelector('.msg-body');
+  const msgBodyEl = assistantMsgEl ? assistantMsgEl.querySelector('.msg-body') : null;
 
   let accumulatedText = '';
+  jarvisAbortController = new AbortController();
+
+  // Instant Stream-to-Voice: Begin streaming sentence pipeline immediately if voice mode or mic input
+  const shouldSpeakVoice = (state.voice.enabled || state.voice.lastInputWasVoice);
+  if (shouldSpeakVoice) {
+    initStreamingVoice();
+  }
 
   // 3. Connect to streaming endpoint via fetch + ReadableStream
   try {
@@ -1553,6 +2121,7 @@ async function sendJarvisMessage() {
         session_id: sessionId,
         message,
       }),
+      signal: jarvisAbortController.signal,
     });
 
     if (!res.ok) {
@@ -1568,6 +2137,12 @@ async function sendJarvisMessage() {
       const { done, value } = await reader.read();
       if (done) break;
 
+      // If user closed the JARVIS window while streaming, break immediately
+      const modal = document.getElementById('jarvis-modal');
+      if (!modal || !modal.classList.contains('open')) {
+        break;
+      }
+
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop(); // keep last incomplete chunk
@@ -1579,11 +2154,21 @@ async function sendJarvisMessage() {
             const data = JSON.parse(trimmed.slice(5).trim());
 
             if (data.type === 'status') {
-              msgBodyEl.innerHTML = `<span class="streaming-status"><em>${escapeHtml(data.status)}</em></span><span class="streaming-cursor"></span>`;
+              if (msgBodyEl) {
+                msgBodyEl.innerHTML = `<span class="streaming-status"><em>${escapeHtml(data.status)}</em></span><span class="streaming-cursor"></span>`;
+              }
             } else if (data.type === 'chunk') {
               accumulatedText += data.content;
-              msgBodyEl.innerHTML = formatMarkdownReply(accumulatedText) + '<span class="streaming-cursor"></span>';
-              messagesContainer.scrollTop = messagesContainer.scrollHeight;
+              // Relay chunk to stream-to-voice engine in real-time (instant speech on first sentence!)
+              if (shouldSpeakVoice) {
+                feedTextToStreamingVoice(data.content);
+              }
+              if (msgBodyEl) {
+                msgBodyEl.innerHTML = formatMarkdownReply(accumulatedText) + '<span class="streaming-cursor"></span>';
+              }
+              if (messagesContainer) {
+                messagesContainer.scrollTop = messagesContainer.scrollHeight;
+              }
             } else if (data.type === 'done') {
               if (data.reply) accumulatedText = data.reply;
             }
@@ -1594,19 +2179,47 @@ async function sendJarvisMessage() {
       }
     }
 
+    // Flush any remaining partial sentence to the voice pipeline
+    if (shouldSpeakVoice) {
+      finishStreamingVoice();
+      state.voice.lastInputWasVoice = false;
+    }
+
     // Finalize message rendering without cursor
-    msgBodyEl.innerHTML = formatMarkdownReply(accumulatedText);
+    if (msgBodyEl) {
+      msgBodyEl.innerHTML = `
+        ${formatMarkdownReply(accumulatedText)}
+        <div class="jarvis-msg-actions">
+          <button type="button" class="jarvis-replay-audio-btn" onclick="speakMessageText(this)" data-text="${escapeHtml(accumulatedText)}" title="Listen to this message">
+            🔊 Listen
+          </button>
+        </div>
+      `;
+    }
     chatHistory.push({ role: 'assistant', content: accumulatedText });
   } catch (err) {
-    console.error('Streaming failed:', err);
-    msgBodyEl.innerHTML = `
-      <div style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.2); padding: 8px; border-radius: 6px;">
-        <strong style="color: #fca5a5;">Connection error:</strong> ${escapeHtml(err.message)}
-      </div>
-    `;
+    if (err.name === 'AbortError') {
+      console.log('JARVIS request aborted (window closed or cancelled).');
+      if (msgBodyEl && !accumulatedText) {
+        msgBodyEl.innerHTML = `<em>Execution paused.</em>`;
+      }
+    } else {
+      console.error('Streaming failed:', err);
+      if (msgBodyEl) {
+        msgBodyEl.innerHTML = `
+          <div style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.2); padding: 8px; border-radius: 6px;">
+            <strong style="color: #fca5a5;">Connection error:</strong> ${escapeHtml(err.message)}
+          </div>
+        `;
+      }
+    }
+  } finally {
+    jarvisAbortController = null;
+    setJarvisProcessingState(false);
+    if (messagesContainer) {
+      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    }
   }
-
-  messagesContainer.scrollTop = messagesContainer.scrollHeight;
 }
 
 function escapeHtml(text) {
@@ -1661,7 +2274,868 @@ function formatMarkdownReply(text) {
   let finalHtml = resultLines.join('<br>');
   finalHtml = finalHtml.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
   finalHtml = finalHtml.replace(/`([^`]+)`/g, '<code>$1</code>');
+
   return finalHtml;
+}
+
+// ============================================================
+// JARVIS Human Voice Engine: Neural TTS & Conversational STT
+// ============================================================
+
+/**
+ * Play subtle, elegant Web Audio chimes for mic engagement
+ */
+function playVoiceChime(type) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    gain.gain.setValueAtTime(0.035, now);
+
+    if (type === 'start') {
+      // Soft ascending chime: 440Hz -> 659.25Hz (A4 to E5 harmonic fifth)
+      osc.frequency.setValueAtTime(440, now);
+      osc.frequency.exponentialRampToValueAtTime(659.25, now + 0.1);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.start(now);
+      osc.stop(now + 0.22);
+    } else {
+      // Soft descending chime: 659.25Hz -> 440Hz
+      osc.frequency.setValueAtTime(659.25, now);
+      osc.frequency.exponentialRampToValueAtTime(440, now + 0.1);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.start(now);
+      osc.stop(now + 0.22);
+    }
+  } catch (e) {
+    // AudioContext blocked without user interaction, ignore
+  }
+}
+
+/**
+ * Converts robotic LLM markdown, tables, abbreviations, and numbers
+ * into natural, conversational, human-structured spoken narrative.
+ */
+function humanizeForSpeech(text) {
+  if (!text) return '';
+
+  let processed = text;
+
+  // 1. Convert Markdown tables to human spoken sentences
+  const lines = processed.split('\n');
+  let inTable = false;
+  let tableHeaders = [];
+  let spokenTableLines = [];
+  let nonTableLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line.startsWith('|') && line.endsWith('|')) {
+      if (line.includes('---')) continue; // Skip header separator
+      const cells = line.split('|').slice(1, -1).map((c) => c.trim().replace(/\*\*/g, ''));
+      if (!inTable) {
+        inTable = true;
+        tableHeaders = cells;
+      } else {
+        // Build conversational sentence for this row
+        const rowParts = [];
+        for (let c = 0; c < cells.length; c++) {
+          const header = tableHeaders[c] || `Item ${c + 1}`;
+          const val = cells[c];
+          if (val && val !== '-' && val !== 'null') {
+            rowParts.push(`${header}: ${val}`);
+          }
+        }
+        if (rowParts.length > 0) {
+          spokenTableLines.push(rowParts.join(', '));
+        }
+      }
+    } else {
+      if (inTable) {
+        inTable = false;
+        if (spokenTableLines.length > 0) {
+          nonTableLines.push("Here are the details: " + spokenTableLines.join('. ') + '.');
+          spokenTableLines = [];
+        }
+      }
+      nonTableLines.push(line);
+    }
+  }
+  if (inTable && spokenTableLines.length > 0) {
+    nonTableLines.push("Here are the details: " + spokenTableLines.join('. ') + '.');
+  }
+  processed = nonTableLines.join('\n');
+
+  // 2. Expand operational terms, abbreviations, and symbols
+  processed = processed
+    .replace(/\(kg\)/gi, 'in kilograms')
+    .replace(/\(ea\)/gi, 'in units')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:kg|kilos|kilogram|kilograms)\b/gi, '$1 kilograms')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:g|grams)\b/gi, '$1 grams')
+    .replace(/(\d+)\s*(?:ea|pcs|pieces)\b/gi, '$1 units')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:liters|ltr|l)\b/gi, '$1 liters')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:ml)\b/gi, '$1 milliliters')
+    // Currency
+    .replace(/\$(\d+)\.(\d{2})\b/g, '$1 dollars and $2 cents')
+    .replace(/\$(\d+)\b/g, '$1 dollars')
+    // Tables and operational identifiers
+    .replace(/\b(?:Table\s+)?T([1-9]\d?)\b/gi, 'Table $1')
+    .replace(/\bOrder\s*#(\d+)\b/gi, 'Order number $1')
+    .replace(/\b#(\d+)\b/g, 'number $1')
+    .replace(/\bpar level\b/gi, 'minimum par level')
+    .replace(/\bLOW_STOCK\b/gi, 'low on stock')
+    .replace(/\bCRITICAL\b/gi, 'critically low')
+    .replace(/\bHEALTHY\b/gi, 'healthy')
+    .replace(/\bSETTLED\b/gi, 'settled')
+    .replace(/\bUNPAID\b/gi, 'unpaid')
+    .replace(/\bPREPARING\b/gi, 'being prepared')
+    .replace(/\bSUBMITTED\b/gi, 'submitted')
+    .replace(/\bSERVED\b/gi, 'served');
+
+  // 3. Remove raw formatting, symbols, and emojis
+  processed = processed
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/#{1,6}\s+/g, '')
+    .replace(/^\s*[-*+]\s+/gm, ' ')
+    .replace(/(\*\*|\*|__|_)(.*?)\1/g, '$2')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return processed;
+}
+
+/**
+ * Intelligent voice selector prioritizing modern Natural/Neural speech engines
+ */
+function getHumanVoice(persona) {
+  if (!('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  if (voices.length === 0) return null;
+
+  const targetPersona = persona || state.voice.persona || 'uk_jarvis';
+
+  // Exclude legacy mechanical desktop synthesizers
+  const nonLegacy = voices.filter(
+    (v) =>
+      !v.name.toLowerCase().includes('espeak') &&
+      !v.name.toLowerCase().includes('desktop')
+  );
+  const candidates = nonLegacy.length > 0 ? nonLegacy : voices;
+
+  if (targetPersona === 'uk_jarvis') {
+    // British Cultured AI voice (Ryan Online Natural / Google UK English Male)
+    const match =
+      candidates.find((v) => v.lang.startsWith('en-GB') && v.name.includes('Ryan')) ||
+      candidates.find((v) => v.name.includes('Google UK English Male')) ||
+      candidates.find((v) => v.lang.startsWith('en-GB') && (v.name.includes('George') || v.name.includes('Oliver') || v.name.includes('Daniel'))) ||
+      candidates.find((v) => v.lang.startsWith('en-GB'));
+    if (match) return match;
+  } else if (targetPersona === 'us_guy') {
+    // American Studio Male (Guy Natural / Christopher / Google US English)
+    const match =
+      candidates.find((v) => v.lang.startsWith('en-US') && v.name.includes('Guy')) ||
+      candidates.find((v) => v.lang.startsWith('en-US') && v.name.includes('Christopher')) ||
+      candidates.find((v) => v.name.includes('Google US English')) ||
+      candidates.find((v) => v.lang.startsWith('en-US') && v.name.includes('Natural'));
+    if (match) return match;
+  } else if (targetPersona === 'natural_female') {
+    // Natural Warm Female (Jenny / Sonia / Google UK Female)
+    const match =
+      candidates.find((v) => (v.lang.startsWith('en-US') || v.lang.startsWith('en-GB')) && v.name.includes('Jenny')) ||
+      candidates.find((v) => (v.lang.startsWith('en-US') || v.lang.startsWith('en-GB')) && v.name.includes('Sonia')) ||
+      candidates.find((v) => v.name.includes('Google UK English Female')) ||
+      candidates.find((v) => (v.lang.startsWith('en-US') || v.lang.startsWith('en-GB')) && v.name.includes('Samantha'));
+    if (match) return match;
+  }
+
+  // Auto best: prioritize Neural / Natural / Online / Google
+  const best =
+    candidates.find((v) => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Online') || v.name.includes('Neural'))) ||
+    candidates.find((v) => v.lang.startsWith('en') && v.name.includes('Google')) ||
+    candidates.find((v) => v.lang.startsWith('en')) ||
+    voices[0];
+
+  return best;
+}
+
+function initVoiceEngine() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SpeechRecognition) {
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.lang = 'en-US';
+
+      recognition.onstart = () => {
+        state.voice.isListening = true;
+        playVoiceChime('start');
+        showVoiceIndicator('listening', '🎙️ Listening to you... Speak now');
+        const micBtn = document.getElementById('jarvis-mic-btn');
+        if (micBtn) micBtn.classList.add('is-listening');
+      };
+
+      recognition.onresult = (event) => {
+        let interimTranscript = '';
+        let finalTranscript = '';
+
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
+          if (event.results[i].isFinal) {
+            finalTranscript += event.results[i][0].transcript;
+          } else {
+            interimTranscript += event.results[i][0].transcript;
+          }
+        }
+
+        const input = document.getElementById('jarvis-input');
+        const transcript = (finalTranscript || interimTranscript).trim();
+        if (input && transcript) {
+          input.value = transcript;
+        }
+        if (transcript) {
+          showVoiceIndicator('listening', `🎙️ Heard: "${transcript}"`);
+        }
+      };
+
+      recognition.onend = () => {
+        state.voice.isListening = false;
+        playVoiceChime('stop');
+        const micBtn = document.getElementById('jarvis-mic-btn');
+        if (micBtn) micBtn.classList.remove('is-listening');
+
+        const input = document.getElementById('jarvis-input');
+        const text = input ? input.value.trim() : '';
+
+        hideVoiceIndicator();
+
+        const modal = document.getElementById('jarvis-modal');
+        const isModalOpen = modal && modal.classList.contains('open');
+
+        // Only dispatch command if modal is open, text is present, and JARVIS is not already processing
+        if (text && isModalOpen && !state.jarvisIsProcessing) {
+          state.voice.lastInputWasVoice = true;
+          sendJarvisMessage();
+        }
+      };
+
+      recognition.onerror = (event) => {
+        console.warn('Voice recognition error:', event.error);
+        state.voice.isListening = false;
+        const micBtn = document.getElementById('jarvis-mic-btn');
+        if (micBtn) micBtn.classList.remove('is-listening');
+        hideVoiceIndicator();
+
+        if (event.error === 'not-allowed') {
+          showToastNotification('warning', 'Microphone Permission', 'Please allow microphone access in your browser to use Voice Mode.');
+        }
+      };
+
+      state.voice.recognition = recognition;
+    } catch (err) {
+      console.warn('Failed to initialize SpeechRecognition:', err);
+    }
+  }
+
+  // Pre-load natural neural voices & populate persona dropdown
+  if ('speechSynthesis' in window) {
+    const syncVoices = () => {
+      window.speechSynthesis.getVoices();
+      const select = document.getElementById('jarvis-voice-persona-select');
+      if (select && state.voice.persona) {
+        select.value = state.voice.persona;
+      }
+    };
+
+    syncVoices();
+    window.speechSynthesis.onvoiceschanged = syncVoices;
+  }
+}
+
+function onVoicePersonaChange() {
+  const select = document.getElementById('jarvis-voice-persona-select');
+  if (!select) return;
+  state.voice.persona = select.value;
+  localStorage.setItem('tavonza_jarvis_voice_persona', select.value);
+
+  const personaLabels = {
+    uk_jarvis: 'British JARVIS (Ryan Neural)',
+    us_guy: 'Guy (Natural Studio Male)',
+    natural_female: 'Jenny (Warm Natural Female)',
+    uk_female: 'Sonia (Calm British Female)',
+  };
+  const voiceName = personaLabels[select.value] || 'Studio Neural Voice';
+  showToastNotification('info', 'Voice Persona Set', `Speaking with: ${voiceName}`);
+
+  speakJarvisResponse("Voice updated. I am ready to assist you.");
+}
+
+function toggleVoiceInput() {
+  if (state.jarvisIsProcessing) {
+    showToastNotification('info', 'JARVIS Busy', 'Please wait for the current command to complete.');
+    return;
+  }
+
+  // Stop any active speech before listening
+  stopJarvisVoice();
+
+  if (state.voice.isListening) {
+    stopActiveVoiceListening();
+  } else {
+    startVoiceListening();
+  }
+}
+
+let vadSilenceTimer = null;
+let vadAudioContext = null;
+
+async function startVoiceListening() {
+  // 1. Primary: Use real-time interactive browser SpeechRecognition
+  // (Provides instant word-by-word typing on screen as you speak + automatic speech-end silence detection)
+  if (state.voice.recognition) {
+    try {
+      const input = document.getElementById('jarvis-input');
+      if (input) input.value = '';
+      state.voice.recognition.start();
+      return;
+    } catch (err) {
+      console.warn('SpeechRecognition start fallback to MediaRecorder:', err);
+    }
+  }
+
+  // 2. Fallback: MediaRecorder with Automatic Silence VAD + Groq Whisper Turbo
+  await startMediaRecorderWithVAD();
+}
+
+async function startMediaRecorderWithVAD() {
+  const currentRole = state.currentPortal;
+  let activeToken = state.customer.token;
+  if (currentRole === 'manager') activeToken = state.manager.token;
+  else if (currentRole === 'waiter') activeToken = state.waiter.token;
+  else if (currentRole === 'kitchen') activeToken = state.kitchen.token;
+  else if (currentRole === 'cashier') activeToken = state.cashier.token;
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert('Microphone access is not supported by your browser.');
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    state.voice.mediaStream = stream;
+    state.voice.audioChunks = [];
+
+    let mimeType = 'audio/webm';
+    if (!MediaRecorder.isTypeSupported('audio/webm')) {
+      mimeType = MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
+    }
+
+    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    state.voice.mediaRecorder = recorder;
+
+    // Automatic Voice Activity Detection (silence detection)
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        vadAudioContext = new AudioCtx();
+        const source = vadAudioContext.createMediaStreamSource(stream);
+        const analyser = vadAudioContext.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        let hasSpoken = false;
+
+        const checkAudio = () => {
+          if (!state.voice.isListening || !recorder || recorder.state === 'inactive') {
+            return;
+          }
+          analyser.getByteFrequencyData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+          const avg = sum / dataArray.length;
+
+          if (avg > 14) {
+            hasSpoken = true;
+            if (vadSilenceTimer) {
+              clearTimeout(vadSilenceTimer);
+              vadSilenceTimer = null;
+            }
+          } else if (hasSpoken) {
+            if (!vadSilenceTimer) {
+              vadSilenceTimer = setTimeout(() => {
+                if (state.voice.isListening && recorder && recorder.state !== 'inactive') {
+                  recorder.stop();
+                }
+              }, 750);
+            }
+          }
+          requestAnimationFrame(checkAudio);
+        };
+        requestAnimationFrame(checkAudio);
+      }
+    } catch (e) {
+      console.warn('VAD AudioContext init skipped:', e);
+    }
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        state.voice.audioChunks.push(e.data);
+      }
+    };
+
+    recorder.onstart = () => {
+      state.voice.isListening = true;
+      playVoiceChime('start');
+      showVoiceIndicator('listening', '🎙️ Listening to you... Speak now');
+      const micBtn = document.getElementById('jarvis-mic-btn');
+      if (micBtn) micBtn.classList.add('is-listening');
+    };
+
+    recorder.onstop = async () => {
+      state.voice.isListening = false;
+      playVoiceChime('stop');
+      const micBtn = document.getElementById('jarvis-mic-btn');
+      if (micBtn) micBtn.classList.remove('is-listening');
+
+      if (vadAudioContext) {
+        try { vadAudioContext.close(); } catch (e) {}
+        vadAudioContext = null;
+      }
+      if (vadSilenceTimer) {
+        clearTimeout(vadSilenceTimer);
+        vadSilenceTimer = null;
+      }
+
+      if (state.voice.mediaStream) {
+        state.voice.mediaStream.getTracks().forEach((track) => track.stop());
+        state.voice.mediaStream = null;
+      }
+
+      const modal = document.getElementById('jarvis-modal');
+      const isModalOpen = modal && modal.classList.contains('open');
+      if (!isModalOpen || state.jarvisIsProcessing || state.voice.audioChunks.length === 0) {
+        hideVoiceIndicator();
+        return;
+      }
+
+      showVoiceIndicator('transcribing', '⚡ Transcribing with Groq Whisper Turbo...');
+
+      try {
+        const audioBlob = new Blob(state.voice.audioChunks, { type: recorder.mimeType || 'audio/webm' });
+        state.voice.audioChunks = [];
+
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'recording.webm');
+
+        const res = await fetch(`${AI_BASE}/ai/voice/transcribe`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+          },
+          body: formData,
+        });
+
+        if (!res.ok) throw new Error('Transcription failed');
+        const data = await res.json();
+        const text = (data.text || '').trim();
+
+        hideVoiceIndicator();
+
+        const curModal = document.getElementById('jarvis-modal');
+        if (curModal && curModal.classList.contains('open') && text && !state.jarvisIsProcessing) {
+          const input = document.getElementById('jarvis-input');
+          if (input) input.value = text;
+          state.voice.lastInputWasVoice = true;
+          sendJarvisMessage();
+        }
+      } catch (transcribeErr) {
+        console.warn('Groq Whisper transcribe error:', transcribeErr);
+        hideVoiceIndicator();
+        showToastNotification('warning', 'Voice Transcribe Error', 'Could not transcribe voice audio. Please try again.');
+      }
+    };
+
+    recorder.start();
+  } catch (err) {
+    console.error('Failed to start microphone recording:', err);
+    showToastNotification('warning', 'Microphone Access', 'Please allow microphone access in your browser settings.');
+  }
+}
+
+function stopActiveVoiceListening() {
+  if (state.voice.recognition && state.voice.isListening) {
+    try {
+      state.voice.recognition.stop();
+    } catch (e) {}
+  }
+  if (state.voice.mediaRecorder && state.voice.mediaRecorder.state !== 'inactive') {
+    try {
+      state.voice.mediaRecorder.stop();
+    } catch (e) {}
+  }
+}
+
+function quickStartVoiceChat() {
+  const modal = document.getElementById('jarvis-modal');
+  if (modal && !modal.classList.contains('open')) {
+    toggleJarvisModal();
+  }
+  setTimeout(() => {
+    toggleVoiceInput();
+  }, 300);
+}
+
+function cancelVoiceListening() {
+  if (state.voice.mediaRecorder && state.voice.mediaRecorder.state !== 'inactive') {
+    try {
+      state.voice.mediaRecorder.onstop = null;
+      state.voice.mediaRecorder.stop();
+    } catch (e) {}
+  }
+  if (state.voice.mediaStream) {
+    state.voice.mediaStream.getTracks().forEach((track) => track.stop());
+    state.voice.mediaStream = null;
+  }
+  state.voice.audioChunks = [];
+
+  if (state.voice.recognition && state.voice.isListening) {
+    try {
+      state.voice.recognition.abort();
+    } catch (e) {}
+  }
+  state.voice.isListening = false;
+  const micBtn = document.getElementById('jarvis-mic-btn');
+  if (micBtn) micBtn.classList.remove('is-listening');
+  hideVoiceIndicator();
+}
+
+function toggleJarvisVoiceMode() {
+  state.voice.enabled = !state.voice.enabled;
+  const btn = document.getElementById('jarvis-voice-mode-btn');
+  const label = document.getElementById('voice-mode-label');
+
+  if (btn) btn.classList.toggle('active', state.voice.enabled);
+  if (label) label.textContent = state.voice.enabled ? 'Voice Mode: ON' : 'Voice Mode: OFF';
+
+  if (state.voice.enabled) {
+    showToastNotification('success', 'Voice Mode Activated', 'JARVIS will speak responses using Neural Cloud Audio and listen for hands-free queries.');
+    speakJarvisResponse("Voice mode activated. I am ready to assist you.");
+  } else {
+    stopJarvisVoice();
+    showToastNotification('info', 'Voice Mode Deactivated', 'Text responses only.');
+  }
+}
+
+// ============================================================
+// Real-Time Stream-to-Voice Relay Engine (Zero-Delay Human Speech)
+// ============================================================
+let streamSpeechBuffer = '';
+let streamVoiceActive = false;
+let sentenceWatchdogTimer = null;
+
+/**
+ * Initializes streaming voice session. Resets buffers and prepares audio queue.
+ */
+function initStreamingVoice() {
+  stopJarvisVoice();
+  streamSpeechBuffer = '';
+  streamVoiceActive = true;
+  state.voice.queue = [];
+  state.voice.isSpeaking = false;
+  state.voice.isQueueRunning = false;
+}
+
+/**
+ * Feeds live SSE stream chunks into the sentence parser.
+ * As soon as the first sentence boundary is completed, starts speech immediately!
+ */
+function feedTextToStreamingVoice(chunk) {
+  if (!streamVoiceActive) return;
+  const modal = document.getElementById('jarvis-modal');
+  if (!modal || !modal.classList.contains('open')) {
+    stopJarvisVoice();
+    return;
+  }
+
+  streamSpeechBuffer += chunk;
+
+  while (streamVoiceActive) {
+    const nextSentence = extractNextSpeechSentence();
+    if (!nextSentence) break;
+    queueSpokenSentence(nextSentence);
+  }
+}
+
+/**
+ * Extracts the next full sentence or clause boundary from the stream buffer.
+ * Ignores decimal points in numbers (e.g. 12.50) and handles long clauses quickly.
+ */
+function extractNextSpeechSentence() {
+  if (!streamSpeechBuffer) return null;
+
+  // 1. Standard sentence enders (. ! ? or newline) not preceded/followed by digits
+  const sentenceRegex = /^([\s\S]+?(?:(?<!\d)[.!?](?!\d)|\n+))(?:\s+|$)/;
+  const match = streamSpeechBuffer.match(sentenceRegex);
+  if (match) {
+    const raw = match[1];
+    streamSpeechBuffer = streamSpeechBuffer.slice(match[0].length);
+    return raw.trim();
+  }
+
+  // 2. Fast clause break: if buffer accumulated >= 8 words and encounters a comma, colon, semicolon, or dash
+  const words = streamSpeechBuffer.trim().split(/\s+/);
+  if (words.length >= 8) {
+    const clauseRegex = /^([\s\S]+?(?:[,;:]|\s+-\s+))(?:\s+|$)/;
+    const clauseMatch = streamSpeechBuffer.match(clauseRegex);
+    if (clauseMatch) {
+      const raw = clauseMatch[1];
+      streamSpeechBuffer = streamSpeechBuffer.slice(clauseMatch[0].length);
+      return raw.trim();
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Called when the LLM stream is finished. Flushes remaining buffer to speech queue.
+ */
+function finishStreamingVoice() {
+  if (!streamVoiceActive) return;
+  streamVoiceActive = false;
+  const remaining = streamSpeechBuffer.trim();
+  streamSpeechBuffer = '';
+  if (remaining.length > 0) {
+    queueSpokenSentence(remaining);
+  }
+}
+
+/**
+ * Humanizes raw text and enqueues it for instant audio playback.
+ */
+function queueSpokenSentence(rawText) {
+  const modal = document.getElementById('jarvis-modal');
+  if (!modal || !modal.classList.contains('open')) {
+    stopJarvisVoice();
+    return;
+  }
+
+  const humanized = humanizeForSpeech(rawText);
+  if (!humanized || !humanized.trim()) return;
+
+  state.voice.queue.push(humanized.trim());
+
+  if (!state.voice.isSpeaking && !state.voice.isQueueRunning) {
+    playNextQueuedSentence();
+  }
+}
+
+/**
+ * Plays queued sentences sequentially with zero-gap chaining.
+ */
+function playNextQueuedSentence() {
+  const modal = document.getElementById('jarvis-modal');
+  if (!modal || !modal.classList.contains('open')) {
+    stopJarvisVoice();
+    return;
+  }
+
+  if (sentenceWatchdogTimer) {
+    clearTimeout(sentenceWatchdogTimer);
+    sentenceWatchdogTimer = null;
+  }
+
+  if (state.voice.queue.length === 0) {
+    // If the stream is still active, wait for subsequent chunks
+    if (streamVoiceActive) {
+      state.voice.isSpeaking = false;
+      return;
+    }
+
+    // Stream finished and all sentences played
+    state.voice.isSpeaking = false;
+    state.voice.isQueueRunning = false;
+    hideVoiceIndicator();
+    const stopBtn = document.getElementById('jarvis-stop-speaking-btn');
+    if (stopBtn) stopBtn.style.display = 'none';
+
+    // Hands-free Voice Mode: Automatically resume listening for user input
+    if (state.voice.enabled) {
+      setTimeout(() => {
+        const curModal = document.getElementById('jarvis-modal');
+        if (
+          curModal &&
+          curModal.classList.contains('open') &&
+          state.voice.enabled &&
+          !state.voice.isSpeaking &&
+          !state.voice.isListening &&
+          !state.jarvisIsProcessing
+        ) {
+          toggleVoiceInput();
+        }
+      }, 500);
+    }
+    return;
+  }
+
+  const sentence = state.voice.queue.shift();
+  if (!sentence) {
+    playNextQueuedSentence();
+    return;
+  }
+
+  state.voice.isSpeaking = true;
+  state.voice.isQueueRunning = true;
+
+  const stopBtn = document.getElementById('jarvis-stop-speaking-btn');
+  if (stopBtn) stopBtn.style.display = 'inline-flex';
+
+  const personaLabels = {
+    uk_jarvis: 'British JARVIS (Ryan Neural)',
+    us_guy: 'Guy (Natural Studio Male)',
+    natural_female: 'Jenny (Warm Natural Female)',
+    uk_female: 'Sonia (Calm British Female)',
+    auto_best: 'Studio Neural Voice',
+  };
+  const personaName = personaLabels[state.voice.persona] || 'Studio Neural Voice';
+  showVoiceIndicator('speaking', `🔊 JARVIS is speaking (${personaName})...`);
+
+  if ('speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.resume();
+    } catch (e) {}
+
+    const utterance = new SpeechSynthesisUtterance(sentence);
+    const voice = getHumanVoice(state.voice.persona);
+    if (voice) utterance.voice = voice;
+
+    const isQuestion = sentence.endsWith('?');
+    const isExclamation = sentence.endsWith('!');
+    utterance.rate = isExclamation ? 1.02 : 0.98;
+    utterance.pitch = isQuestion ? 1.05 : isExclamation ? 1.03 : 1.0;
+
+    let hasEnded = false;
+    const advanceQueue = () => {
+      if (hasEnded) return;
+      hasEnded = true;
+      if (sentenceWatchdogTimer) {
+        clearTimeout(sentenceWatchdogTimer);
+        sentenceWatchdogTimer = null;
+      }
+      setTimeout(() => {
+        const curModal = document.getElementById('jarvis-modal');
+        if (curModal && curModal.classList.contains('open') && state.voice.isQueueRunning) {
+          playNextQueuedSentence();
+        } else {
+          stopJarvisVoice();
+        }
+      }, 40);
+    };
+
+    utterance.onend = advanceQueue;
+    utterance.onerror = (err) => {
+      console.warn('Sentence speech error:', err);
+      advanceQueue();
+    };
+
+    // Safety watchdog: sentence should not take longer than 15s to speak
+    sentenceWatchdogTimer = setTimeout(() => {
+      if (!hasEnded) {
+        console.warn('SpeechSynthesis watchdog timeout triggered, advancing sentence.');
+        advanceQueue();
+      }
+    }, 15000);
+
+    window.speechSynthesis.speak(utterance);
+  } else {
+    playNextQueuedSentence();
+  }
+}
+
+/**
+ * Instant replay or spoken text entry (e.g. for "🔊 Listen" button or persona greetings).
+ * Immediately parses into sentences and begins playing in ~10ms without network delay.
+ */
+function speakJarvisResponse(text) {
+  const modal = document.getElementById('jarvis-modal');
+  if (!modal || !modal.classList.contains('open')) {
+    return;
+  }
+
+  stopJarvisVoice();
+
+  const humanized = humanizeForSpeech(text);
+  if (!humanized || !humanized.trim()) return;
+
+  initStreamingVoice();
+  feedTextToStreamingVoice(humanized + '. ');
+  finishStreamingVoice();
+}
+
+/**
+ * Stops all audio playback, clears streaming buffers, and cancels all utterances immediately.
+ */
+function stopJarvisVoice() {
+  streamVoiceActive = false;
+  streamSpeechBuffer = '';
+  state.voice.isQueueRunning = false;
+  state.voice.queue = [];
+  state.voice.isSpeaking = false;
+
+  if (sentenceWatchdogTimer) {
+    clearTimeout(sentenceWatchdogTimer);
+    sentenceWatchdogTimer = null;
+  }
+
+  // Stop Cloud Neural Audio Player
+  const audioEl = document.getElementById('jarvis-neural-audio');
+  if (audioEl) {
+    audioEl.pause();
+    audioEl.currentTime = 0;
+    audioEl.removeAttribute('src');
+  }
+
+  // Stop browser synthesis
+  if ('speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch (e) {}
+  }
+
+  hideVoiceIndicator();
+  const stopBtn = document.getElementById('jarvis-stop-speaking-btn');
+  if (stopBtn) stopBtn.style.display = 'none';
+}
+
+function speakMessageText(btnEl) {
+  const text = btnEl ? btnEl.getAttribute('data-text') : '';
+  if (text) {
+    speakJarvisResponse(text);
+  }
+}
+
+function showVoiceIndicator(mode, text) {
+  const bar = document.getElementById('jarvis-voice-indicator');
+  const textEl = document.getElementById('jarvis-voice-status-text');
+  if (!bar || !textEl) return;
+
+  bar.className = `jarvis-voice-status-bar ${mode}`;
+  textEl.textContent = text;
+  bar.style.display = 'flex';
+}
+
+function hideVoiceIndicator() {
+  const bar = document.getElementById('jarvis-voice-indicator');
+  if (bar) bar.style.display = 'none';
 }
 
 // ============================================================
@@ -1991,4 +3465,22 @@ function renderCashierPaymentHistory() {
     )
     .join('');
 }
+
+// ============================================================
+// Global Window Event Listeners for JARVIS
+// ============================================================
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const modal = document.getElementById('jarvis-modal');
+    if (modal && modal.classList.contains('open')) {
+      closeJarvisModal();
+    }
+  }
+});
+
+window.addEventListener('beforeunload', () => {
+  stopJarvisVoice();
+  cancelVoiceListening();
+});
+
 

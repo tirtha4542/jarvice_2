@@ -23,6 +23,10 @@ tenacity==9.0.0
 # ---- Model provider: Groq (kept isolated behind providers/) ----
 groq==0.11.0
 
+# ---- Voice Processing (Groq Whisper STT + Microsoft Edge Neural TTS) ----
+edge-tts>=7.0.0
+python-multipart>=0.0.9
+
 # ---- Cache / conversation state (ElastiCache Redis/Valkey in production) ----
 redis==5.0.8
 

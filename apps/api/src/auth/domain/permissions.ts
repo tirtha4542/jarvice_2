@@ -28,6 +28,7 @@ export const Permissions = {
   STAFF_MANAGE: 'staff.manage',
   REPORTS_READ: 'reports.read',
   INVENTORY_READ: 'inventory.read',
+  INVENTORY_WRITE: 'inventory.write',
 } as const;
 
 export type Permission = (typeof Permissions)[keyof typeof Permissions] | string;
